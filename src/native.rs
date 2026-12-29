@@ -49,6 +49,7 @@ functions! {
     supports_language(Handle, Text) -> c_int;
     voice_open(Handle, Text, Text, Text, *mut Handle) -> c_int;
     voice_close(Handle);
+    voice_create(Handle, Text, *const f32, usize, c_int, Text, Text, Text) -> c_int;
     synthesize_stream(Handle, Handle, Text, Text, u64, Callback, Handle, *mut Handle) -> c_int;
     audio_cut_short(Handle) -> c_int;
     audio_samples(Handle, *mut usize) -> *const f32;
@@ -99,6 +100,54 @@ unsafe extern "C" fn progress(_: *const f32, _: usize, user: Handle) -> c_int {
 }
 
 impl Model {
+    pub fn create(
+        &mut self,
+        encoder: &Path,
+        sample: &[f32],
+        rate: i32,
+        meta: &crate::voices::Custom,
+        target: &Path,
+    ) -> Result<()> {
+        let status = unsafe {
+            (self.api.voice_create)(
+                self.model,
+                CString::new(encoder.as_os_str().as_encoded_bytes())?.as_ptr(),
+                sample.as_ptr(),
+                sample.len(),
+                rate,
+                CString::new(meta.transcript.as_str())?.as_ptr(),
+                CString::new(meta.language.as_str())?.as_ptr(),
+                CString::new(target.as_os_str().as_encoded_bytes())?.as_ptr(),
+            )
+        };
+        ensure!(status == 0, "voice encoder rejected the recording");
+        Ok(())
+    }
+
+    pub fn load_custom(&mut self, file: &Path, meta: &crate::voices::Custom) -> Result<()> {
+        let mut handle = ptr::null_mut();
+        let status = unsafe {
+            (self.api.voice_open)(
+                self.model,
+                CString::new(file.as_os_str().as_encoded_bytes())?.as_ptr(),
+                CString::new(meta.transcript.as_str())?.as_ptr(),
+                CString::new(meta.language.as_str())?.as_ptr(),
+                &mut handle,
+            )
+        };
+        ensure!(status == 0 && !handle.is_null(), "custom voice unavailable");
+        self.voices.insert(meta.id.clone(), handle);
+        Ok(())
+    }
+
+    pub fn unload_custom(&mut self, id: &str) {
+        if let Some(v) = self.voices.remove(id) {
+            unsafe {
+                (self.api.voice_close)(v);
+            }
+        }
+    }
+
     pub fn open(
         runtime: &Path,
         dir: &Path,

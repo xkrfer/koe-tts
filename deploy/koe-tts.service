@@ -13,6 +13,7 @@ TimeoutStopSec=135
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=strict
+ReadWritePaths=/var/lib/koe-tts/custom-voices
 ProtectHome=yes
 PrivateTmp=yes
 PrivateDevices=yes

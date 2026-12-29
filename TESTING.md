@@ -11,9 +11,23 @@ cargo build --locked
 python3 scripts/verify.py
 # 已安装 openai 时可附加 SDK 测试
 python3 scripts/verify.py --sdk
+# 已通过 fetch --cloning 准备语音编码器时，测试合成样本录入和删除
+python3 scripts/verify.py --sdk --cloning
 ```
 
-## 真实推理样本
+## 0.2.0 兼容性测试
+
+在 macOS 和 Linux amd64 上分别验证 6 种格式 × 2 种传输方式。验证程序解码 SSE 的 Base64 分片、检查 `speech.audio.done`，并用 FFmpeg 解码每种封装格式。原始 PCM 直接检查字节数与时长。需要完整的 FFmpeg；`--skip-mp3` 跳过所有涉及 FFmpeg 的格式和变速验证。
+
+| 语速 | 0.25× | 0.8× | 1× | 1.25× | 4× |
+|---|---:|---:|---:|---:|---:|
+| Linux amd64 同一句中文的时长（秒） | 10.356 | 3.230 | 2.600 | 2.081 | 0.649 |
+
+通过官方 Python SDK 和 HTTPS 测试 `gpt-4o-mini-tts`、`alloy`、`speed=1.25`、中文复合风格指令和 PCM SSE。一次请求返回 286 个增量事件、40.438 秒音频，首次收到音频耗时 0.662 秒，完整接收耗时 5.328 秒。该结果包含网络和反向代理耗时。
+
+在 macOS、Linux amd64 和 arm64 上用自生成的 WAV 验证：缺少有效授权确认返回 400、创建音色、读取元数据、用 `voice.id` 合成、删除后查询返回 404。测试使用独立的临时音色目录。未测试自然人录音的音色相似度。
+
+## 0.1.0 真实推理样本
 
 一次请求发送五段相同的中文短文，PCM 格式。首段延迟从发起 HTTP 请求计至客户端读到前 512 字节。RTF 为总耗时除以音频时长。以下为单次运行样本，不能代表生产环境吞吐量。
 

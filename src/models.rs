@@ -14,6 +14,7 @@ const REV: &str = "0d00c58515ae2063ef41a9781a64005a0bab6ed0";
 const MANIFEST_ID: &str = "5be94ef293ad064e32d47540fd090628171b5b85";
 pub const BACKBONE: &str = "neutts-backbone-q8_0.gguf";
 pub const DECODER: &str = "neutts-decoder-q8_0.gguf";
+pub const ENCODER: &str = "neutts-voice-encoder-q8_0.gguf";
 const DICT: [&str; 9] = [
     "japanese/COPYING",
     "japanese/char.bin",
@@ -91,7 +92,7 @@ fn download(dir: &Path, name: &str) -> Result<NamedTempFile> {
     Ok(file)
 }
 
-pub fn prepare(dir: &Path, japanese: bool, fetch: bool) -> Result<()> {
+pub fn prepare(dir: &Path, japanese: bool, cloning: bool, fetch: bool) -> Result<()> {
     let path = dir.join("SHA256SUMS");
     let sums = match manifest(&path) {
         Ok(sums) => sums,
@@ -105,6 +106,7 @@ pub fn prepare(dir: &Path, japanese: bool, fetch: bool) -> Result<()> {
     };
     for name in [BACKBONE, DECODER]
         .into_iter()
+        .chain(cloning.then_some(ENCODER))
         .chain(DICT.into_iter().filter(|_| japanese))
     {
         let hash = sums

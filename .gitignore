@@ -2,6 +2,7 @@
 /target/
 /dist/
 /models/
+/custom-voices/
 /runtime/
 __pycache__/
 .DS_Store

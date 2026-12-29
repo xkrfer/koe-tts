@@ -6,6 +6,7 @@ pub struct Config {
     pub key: String,
     pub runtime: PathBuf,
     pub models: PathBuf,
+    pub voice_dir: Option<PathBuf>,
     pub langs: Vec<String>,
     pub default_voice: String,
     pub threads: i32,
@@ -41,6 +42,8 @@ impl Config {
             ),
             runtime: get("RUNTIME_DIR", "./runtime").into(),
             models,
+            voice_dir: (get("TTS_ENABLE_CLONING", "false") == "true")
+                .then(|| get("TTS_VOICE_DIR", "./custom-voices").into()),
             langs,
             default_voice: get("DEFAULT_VOICE", "mei"),
             threads: limit("TTS_THREADS", 2, 128)? as i32,

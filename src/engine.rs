@@ -9,7 +9,7 @@ use std::{
     thread,
 };
 use tokio::{
-    sync::{OwnedSemaphorePermit, Semaphore, mpsc},
+    sync::{Semaphore, mpsc},
     time::{Instant, timeout_at},
 };
 
@@ -22,14 +22,7 @@ pub enum Event {
     Failed,
 }
 
-struct Job {
-    text: String,
-    voice: String,
-    lang: String,
-    deadline: Instant,
-    output: mpsc::Sender<Event>,
-    _slot: OwnedSemaphorePermit,
-}
+type Job = Box<dyn FnOnce(&mut Model) + Send>;
 
 pub struct Pool {
     pub voices: Voices,
@@ -48,7 +41,6 @@ impl Pool {
             let (ready, result) = blocking::channel();
             let rx = rx.clone();
             let cfg = cfg.clone();
-            let rt = tokio::runtime::Handle::current();
             thread::Builder::new()
                 .name(format!("neutts-{i}"))
                 .spawn(move || {
@@ -66,28 +58,7 @@ impl Pool {
                     loop {
                         let job = rx.lock().unwrap().recv();
                         let Ok(job) = job else { break };
-                        let cancelled = || job.output.is_closed() || Instant::now() >= job.deadline;
-                        let send = |event| {
-                            rt.block_on(async {
-                                timeout_at(job.deadline, job.output.send(event)).await
-                            })
-                            .is_ok_and(|r| r.is_ok())
-                        };
-                        let result = generate(
-                            &job.text,
-                            |s| {
-                                ensure!(!cancelled(), "cancelled");
-                                model.speak(&job.voice, &job.lang, s, &cancelled)
-                            },
-                            |buf| send(Event::Audio(buf)),
-                        );
-                        if !cancelled() {
-                            send(match result {
-                                Ok(true) => Event::Done,
-                                Ok(false) => Event::Invalid,
-                                Err(_) => Event::Failed,
-                            });
-                        }
+                        job(&mut model);
                     }
                 })?;
             voices = result.recv()??;
@@ -103,25 +74,57 @@ impl Pool {
         })
     }
 
+    pub fn schedule(&self, job: impl FnOnce(&mut Model) + Send + 'static) -> Option<()> {
+        let slot = self.slots.clone().try_acquire_owned().ok()?;
+        self.jobs
+            .try_send(Box::new(move |model| {
+                let _slot = slot;
+                job(model);
+            }))
+            .ok()
+    }
+
     pub fn submit(
         &self,
         text: String,
         voice: String,
         lang: String,
+        custom: Option<(std::path::PathBuf, crate::voices::Custom)>,
         deadline: Instant,
     ) -> Option<mpsc::Receiver<Event>> {
-        let slot = self.slots.clone().try_acquire_owned().ok()?;
         let (output, rx) = mpsc::channel(2);
-        self.jobs
-            .try_send(Job {
-                text,
-                voice,
-                lang,
-                deadline,
-                output,
-                _slot: slot,
-            })
-            .ok()?;
+        let rt = tokio::runtime::Handle::current();
+        self.schedule(move |model| {
+            let cancelled = || output.is_closed() || Instant::now() >= deadline;
+            let send = |event| {
+                rt.block_on(async { timeout_at(deadline, output.send(event)).await })
+                    .is_ok_and(|r| r.is_ok())
+            };
+            if let Some((file, meta)) = &custom
+                && model.load_custom(file, meta).is_err()
+            {
+                send(Event::Invalid);
+                return;
+            }
+            let result = generate(
+                &text,
+                |s| {
+                    ensure!(!cancelled(), "cancelled");
+                    model.speak(&voice, &lang, s, &cancelled)
+                },
+                |buf| send(Event::Audio(buf)),
+            );
+            if custom.is_some() {
+                model.unload_custom(&voice);
+            }
+            if !cancelled() {
+                send(match result {
+                    Ok(true) => Event::Done,
+                    Ok(false) => Event::Invalid,
+                    Err(_) => Event::Failed,
+                });
+            }
+        })?;
         Some(rx)
     }
 }

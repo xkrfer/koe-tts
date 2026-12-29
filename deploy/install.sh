@@ -14,6 +14,7 @@ if ! id koe-tts >/dev/null 2>&1; then
     useradd --system --user-group --no-create-home --home-dir /var/lib/koe-tts --shell /usr/sbin/nologin koe-tts
 fi
 install -d -o root -g koe-tts -m 0750 "$etc" /var/lib/koe-tts "$models" "$runtime"
+install -d -o koe-tts -g koe-tts -m 0700 /var/lib/koe-tts/custom-voices
 if [ ! -f "$etc/.env" ]; then
     umask 077
     tmp=$(mktemp "$etc/.env.XXXXXXXX")
@@ -21,7 +22,8 @@ if [ ! -f "$etc/.env" ]; then
     key=$(openssl rand -hex 32)
     printf 'TTS_API_KEY=%s\nMODEL_DIR=%s\nRUNTIME_DIR=%s\n' "$key" "$models" "$runtime" > "$tmp"
     unset key
-    grep -Ev '^(#|TTS_API_KEY=|MODEL_DIR=|RUNTIME_DIR=)' .env.example >> "$tmp"
+    printf 'TTS_VOICE_DIR=/var/lib/koe-tts/custom-voices\n' >> "$tmp"
+    grep -Ev '^(#|TTS_API_KEY=|MODEL_DIR=|RUNTIME_DIR=|TTS_VOICE_DIR=)' .env.example >> "$tmp"
     chown root:koe-tts "$tmp"
     chmod 0640 "$tmp"
     mv "$tmp" "$etc/.env"

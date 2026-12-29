@@ -1,6 +1,6 @@
 # koe-tts
 
-自托管语音合成服务，与 [koe-asr](https://github.com/xkrfer/koe-asr) 配套。Rust、Axum、Tokio 通过官方 C API 调用 [NeuTTS Mini 1](https://huggingface.co/neuphonic/neutts-mini-1)。CPU 推理，支持 OpenAI Audio Speech 常用参数、分段流式 PCM、WAV 和 MP3。服务器无需 Python、GPU 或容器。
+自托管语音合成服务，与 [koe-asr](https://github.com/xkrfer/koe-asr) 配套。Rust、Axum、Tokio 通过官方 C API 调用 [NeuTTS Mini 1](https://huggingface.co/neuphonic/neutts-mini-1)。支持 0.25–4 倍速、六种音频格式、SSE、长文分段合成和经授权的自定义音色。服务器无需 Python、GPU 或容器。
 
 默认监听 `127.0.0.1:8001`，预加载中、英、日、韩共 9 个音色。模型和字典需由使用者自行授权下载。参见 [实测记录](TESTING.md)。
 
@@ -15,7 +15,7 @@
 
 ## 从源码运行
 
-构建机需要稳定版 Rust（实测 1.101）、系统链接器、Python 3.10+、curl 和 CA 证书。MP3 需要带 `libmp3lame` 的 FFmpeg。Linux amd64 需要 AVX2，Linux arm64 需要 Armv8.2-A、DotProd 和 FP16；官方 Linux 运行库要求 glibc 2.28+。也可在 Apple Silicon 上开发。
+构建机需要稳定版 Rust（实测 1.101）、系统链接器、Python 3.10+、curl 和 CA 证书。变速、音效和压缩格式需要支持 `atempo`、`libmp3lame`、`libopus`、`aac` 和 `flac` 的 FFmpeg。Linux amd64 需要 AVX2，Linux arm64 需要 Armv8.2-A、DotProd 和 FP16；官方 Linux 运行库要求 glibc 2.28+。也可在 Apple Silicon 上开发。
 
 ```sh
 cargo build --locked --release
@@ -71,12 +71,40 @@ curl -fsS http://127.0.0.1:8001/v1/audio/speech \
 
 | 字段 | 行为 |
 |---|---|
-| `model` | 必填，`neutts-mini-1`。 |
+| `model` | 必填，`neutts-mini-1`。兼容 `tts-1`、`tts-1-hd`、`gpt-4o-mini-tts` 及其 `-2025-03-20`、`-2025-12-15` 版本名，全部调用本地 NeuTTS。 |
 | `input` | 必填，含可发音文字或数字。默认最多 4096 个 Unicode 码点。 |
-| `voice` | 默认 `mei`。中文 `mei`、`wei`、`hao`；英语 `amelia`、`oscar`；日语 `haruka`、`kenji`；韩语 `minji`、`junho`。 |
-| `language` | 扩展参数。默认使用所选音色的语言，也可显式指定启用的语言。每个请求使用同一种语言。 |
-| `response_format` | 默认 `mp3`（96 kbps），可选 `wav` 或 `pcm`。PCM 是无文件头、24 kHz、单声道、16 位有符号小端。 |
-| `speed` / `stream_format` | 仅接受 `1.0` / `audio` 或省略。暂不支持变速、SSE、声音克隆及词级时间戳。 |
+| `voice` | 名称或 `{"id":"voice_…"}`，默认 `mei`。中文 `mei`、`wei`、`hao`；英语 `amelia`、`oscar`；日语 `haruka`、`kenji`；韩语 `minji`、`junho`。 |
+| `language` | 扩展参数。默认使用所选音色的语言；对兼容别名按假名、韩文、汉字、其余文本依次推断日、韩、中、英。混读或纯汉字日语建议显式指定。 |
+| `response_format` | `mp3`（默认 96 kbps）、`opus`（Ogg）、`aac`（ADTS）、`flac`、`wav`、`pcm`。PCM 是无文件头、24 kHz、单声道、16 位有符号小端。 |
+| `speed` | 0.25–4.0，默认 1。FFmpeg 分级变速，单独设置语速时保持音高。 |
+| `stream_format` | `audio`（默认原始音频）或 `sse`（Base64 音频事件）。 |
+| `instructions` | 可选，最多 4096 个字符。支持下列本地预设，不能执行任意自然语言表演指令。 |
+
+`alloy`、`coral`、`nova`、`sage`、`shimmer`、`marin` 映射到对应语言的本地女声；`ash`、`ballad`、`echo`、`fable`、`onyx`、`verse`、`cedar` 映射到本地男声。中文男声默认 `wei`，`onyx` 和 `cedar` 使用 `hao`。名称仅供兼容客户端，不复刻 OpenAI 声音。响应头 `X-TTS-Model` 和 `X-TTS-Voice` 标明实际使用的模型和音色。
+
+### 语速、风格和 SSE
+
+```json
+{"model":"gpt-4o-mini-tts","input":"请听一段加速播放的示例。","voice":"alloy","speed":1.25,"response_format":"pcm","stream_format":"sse"}
+```
+
+`instructions` 支持 `自然 / natural`、`温柔 / gentle`、`欢快 / cheerful`、`沉稳 / calm`、`低沉 / deep`、`高音 / high pitch`，以及 `慢一点 / slow` 和 `快一点 / fast`。可以组合一个风格和一个速度，如 `请用温柔的语气朗读，慢一点`。这些预设通过调节语速、音高和音量实现；速度指令覆盖风格自带的节奏系数，再与 `speed` 相乘并限制在 0.25–4。无匹配指令返回 400。若只需精确控制语速，请只传 `speed`。
+
+SSE 每个 `data:` 行为一个 JSON 事件。依次对 `speech.audio.delta` 事件中的 `delta` 做 Base64 解码，拼接解码后的字节；收到 `speech.audio.done` 才表示成功。遇到 `error` 事件或连接提前中断时丢弃不完整的结果。本地引擎不提供 OpenAI token 用量。WAV 需先计算文件头长度，完整生成后才发送，包括 SSE 模式。其余格式可在合成后续段落时播放。
+
+### 自定义音色（可选）
+
+在授权下载机执行 `koe-tts fetch --cloning`，额外下载约 49 MB 的语音编码器。将编码器一并复制到模型目录。在运行环境设置 `TTS_ENABLE_CLONING=true` 并重启。旧版 systemd 安装请同步更新服务单元，创建仅服务用户可访问的 `/var/lib/koe-tts/custom-voices`，在 `.env` 设置 `TTS_VOICE_DIR` 指向该路径。
+
+仅录入已获发声者授权的样本。`POST /v1/audio/voices` 使用本地扩展协议，需要 `consent=speaker_authorized` 明确确认授权、逐字稿和样本语言。请使用 1–20 秒、8–48 kHz 单声道 PCM16 WAV，推荐干净的 5–8 秒录音。请求体上限 2 MiB。授权确认由调用者负责，服务不会验证发声者身份。该接口与 OpenAI 托管的 consent ID 流程不同。
+
+```sh
+curl -fsS http://127.0.0.1:8001/v1/audio/voices -H "Authorization: Bearer $TTS_API_KEY" \
+  -F name=narrator -F language=zh -F consent=speaker_authorized \
+  -F 'transcript=这里填写录音实际说出的每一个字。' -F audio_sample=@sample.wav
+```
+
+返回的 `id` 可直接传给 `voice` 或使用 `{"id":"…"}`。`GET /v1/audio/voices` 列出可用音色，`GET`、`DELETE /v1/audio/voices/{id}` 查询或删除自定义音色。最多保存 32 个。服务保留音色特征、逐字稿和元数据，不保存原始 WAV。所有持有服务密钥的人都能调用和管理这些音色；仅向可信用户分发密钥，关闭功能不会删除已存文件。
 
 错误返回 `{"error":{"message":"…","type":"…","param":null,"code":400}}`。400 参数或文本无效，401 密钥无效，408 超时，413 输入超限，429 推理实例已满，500 合成或编码失败。遇到 429 请退避重试。
 
@@ -100,7 +128,7 @@ with client.audio.speech.with_streaming_response.create(
 
 NeuTTS 每次原生调用最多生成 30 秒。服务先按标点、空白与字素边界分段，首段预算较短。每段合成后检查 `neutts_audio_cut_short`。引擎拒绝过长输入或截断时，丢弃该段结果并拆小重试。确认完整的段只发送一次。句尾、分号和换行会增加短暂停顿。分句可能影响跨段语调，连续数字或无标点长文需按实际内容试听。
 
-`pcm` 按完整段流式输出，首包需等待第一段通过检查。客户端可边收边播。已返回 HTTP 200 后若发生错误，连接会异常结束，客户端应将该响应视为不完整。`wav` 和 `mp3` 在完整合成后返回。一次请求最多生成 1200 秒音频，也受超时限制。断开连接或超时后，在下一个原生回调处协作取消。
+首包需等待第一段通过检查。压缩格式在同一请求中复用一个编码器。原始音频响应开始后若出现错误，连接会异常结束。一次请求最多合成 1200 秒原速音频，变速后 WAV 也以 1200 秒为限。断开连接或超时后，在下一个原生回调处协作取消。
 
 ## 配置
 
@@ -116,6 +144,7 @@ NeuTTS 每次原生调用最多生成 30 秒。服务先按标点、空白与字
 | `TTS_MAX_CHARS` | `4096`，可在 1–32768 范围内调整。 |
 | `TTS_REQUEST_TIMEOUT_SECONDS` | `120`，包含请求体读取、生成和编码。调高时同步调整 systemd 的 `TimeoutStopSec` 和代理超时。 |
 | `MODEL_DIR` / `RUNTIME_DIR` | `./models` / `./runtime`。安装脚本使用绝对路径。运行库目录必须可信。 |
+| `TTS_ENABLE_CLONING` / `TTS_VOICE_DIR` | 默认 `false` / `./custom-voices`。开启后需编码器和私有可写数据目录。 |
 
 ## 上游许可
 

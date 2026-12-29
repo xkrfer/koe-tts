@@ -12,7 +12,7 @@ for package in meta['packages']:
         continue
     print(f"\n{package['name']} {package['version']} — {package['license']}\n")
     root = Path(package['manifest_path']).parent
-    files = [p for pattern in ('LICENSE*', 'COPYING*', 'NOTICE*') for p in root.glob(pattern) if p.is_file()]
+    files = [p for p in root.iterdir() if p.is_file() and p.name.upper().startswith(('LICENSE', 'COPYING', 'NOTICE'))]
     if not files:
         raise RuntimeError(f"missing notices: {package['name']}")
     for path in sorted(files):

@@ -5,6 +5,7 @@ mod engine;
 mod models;
 mod native;
 mod segment;
+mod voices;
 
 use anyhow::{Result, bail};
 use std::{env, path::PathBuf};
@@ -18,12 +19,21 @@ async fn main() -> Result<()> {
     let langs = env::var("SUPPORTED_LANGUAGES").unwrap_or_else(|_| "zh,en,ja,ko".into());
     let langs: Vec<_> = langs.split(',').map(|s| s.trim().to_owned()).collect();
     let japanese = langs.iter().any(|lang| lang == "ja");
+    let cloning = env::var("TTS_ENABLE_CLONING").as_deref() == Ok("true");
     match env::args().nth(1).as_deref() {
-        Some("fetch") => models::prepare(&dir, japanese, true),
-        Some("verify") => models::prepare(&dir, japanese, false),
+        Some("fetch") => models::prepare(
+            &dir,
+            japanese,
+            cloning || env::args().nth(2).as_deref() == Some("--cloning"),
+            true,
+        ),
+        Some("verify") => models::prepare(&dir, japanese, cloning, false),
         Some("serve") => {
             let cfg = std::sync::Arc::new(config::Config::load(dir, langs)?);
-            models::prepare(&cfg.models, japanese, false)?;
+            models::prepare(&cfg.models, japanese, cloning, false)?;
+            if let Some(dir) = &cfg.voice_dir {
+                voices::init(dir)?;
+            }
             let pool = engine::Pool::start(&cfg)?;
             let listener = tokio::net::TcpListener::bind(cfg.addr).await?;
             eprintln!("koe-tts listening on {}", listener.local_addr()?);

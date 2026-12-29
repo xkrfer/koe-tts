@@ -1,7 +1,8 @@
 use crate::{
-    audio,
+    audio::{self, Format},
     config::Config,
     engine::{Event, Pool},
+    voices as catalog,
 };
 use axum::{
     Extension, Json, Router,
@@ -12,6 +13,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{get, post},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD};
 use serde::Deserialize;
 use serde_json::json;
 use std::{io, sync::Arc};
@@ -22,19 +24,28 @@ use tokio::{
 };
 
 const MODEL: &str = "neutts-mini-1";
-struct App {
-    cfg: Arc<Config>,
-    pool: Pool,
+const MODELS: [&str; 6] = [
+    MODEL,
+    "tts-1",
+    "tts-1-hd",
+    "gpt-4o-mini-tts",
+    "gpt-4o-mini-tts-2025-03-20",
+    "gpt-4o-mini-tts-2025-12-15",
+];
+pub(crate) struct App {
+    pub cfg: Arc<Config>,
+    pub pool: Pool,
+    pub enrollment: tokio::sync::Mutex<()>,
 }
-type Shared = Arc<App>;
-type Error = (StatusCode, &'static str);
+pub(crate) type Shared = Arc<App>;
+pub(crate) type Error = (StatusCode, &'static str);
 const TIMEOUT: Error = (StatusCode::REQUEST_TIMEOUT, "Request timed out");
 const FAILED: Error = (
     StatusCode::INTERNAL_SERVER_ERROR,
     "Speech generation failed",
 );
 
-fn error((status, msg): Error) -> Response {
+pub(crate) fn error((status, msg): Error) -> Response {
     let kind = match status.as_u16() {
         401 => "authentication_error",
         429 => "rate_limit_error",
@@ -49,10 +60,23 @@ fn error((status, msg): Error) -> Response {
 }
 
 pub fn router(cfg: Arc<Config>, pool: Pool) -> Router {
-    let app = Arc::new(App { cfg, pool });
+    let app = Arc::new(App {
+        cfg,
+        pool,
+        enrollment: tokio::sync::Mutex::new(()),
+    });
     Router::new()
         .route("/v1/models", get(models))
-        .route("/v1/audio/voices", get(voices))
+        .route(
+            "/v1/audio/voices",
+            get(voices)
+                .post(catalog::create)
+                .layer(DefaultBodyLimit::max(2 * 1024 * 1024)),
+        )
+        .route(
+            "/v1/audio/voices/{id}",
+            get(catalog::detail).delete(catalog::remove),
+        )
         .route("/v1/audio/speech", post(speech))
         .route_layer(middleware::from_fn_with_state(app.clone(), protect))
         .route("/health", get(health))
@@ -65,9 +89,9 @@ pub fn router(cfg: Arc<Config>, pool: Pool) -> Router {
 }
 
 async fn models() -> impl IntoResponse {
-    Json(json!({"object":"list","data":[{
-        "id": MODEL, "object":"model", "created":0, "owned_by":"neuphonic"
-    }]}))
+    Json(json!({"object":"list","data":MODELS.map(|id| json!({
+        "id":id,"object":"model","created":0,"owned_by":"neuphonic","backend":MODEL
+    }))}))
 }
 
 async fn protect(State(app): State<Shared>, mut req: Request, next: Next) -> Response {
@@ -97,23 +121,27 @@ async fn health(State(app): State<Shared>) -> impl IntoResponse {
         "default_voice":app.cfg.default_voice, "sample_rate":24000}),
     )
 }
-async fn voices(State(app): State<Shared>) -> impl IntoResponse {
-    let voices: Vec<_> = app
+async fn voices(State(app): State<Shared>) -> Response {
+    let mut voices: Vec<_> = app
         .pool
         .voices
         .iter()
         .map(|(id, v)| json!({"id":id,"language":v.language}))
         .collect();
-    Json(json!({"object":"list","data":voices}))
+    if let Some(dir) = &app.cfg.voice_dir {
+        match catalog::list(dir) {
+            Ok(custom) => voices.extend(custom),
+            Err(_) => return error(FAILED),
+        }
+    }
+    Json(json!({"object":"list","data":voices,"aliases":catalog::ALIASES,"cloning":app.cfg.voice_dir.is_some()})).into_response()
 }
 
-#[derive(Deserialize, Default, PartialEq, Eq)]
-#[serde(rename_all = "lowercase")]
-enum Format {
-    #[default]
-    Mp3,
-    Wav,
-    Pcm,
+#[derive(Deserialize)]
+#[serde(untagged, deny_unknown_fields)]
+enum VoiceRef {
+    Name(String),
+    Id { id: String },
 }
 
 #[derive(Deserialize)]
@@ -121,7 +149,8 @@ enum Format {
 struct Speech {
     model: String,
     input: String,
-    voice: Option<String>,
+    voice: Option<VoiceRef>,
+    instructions: Option<String>,
     language: Option<String>,
     #[serde(default)]
     response_format: Format,
@@ -168,7 +197,7 @@ async fn receive(rx: &mut Receiver<Event>, deadline: Instant) -> Result<Option<V
 
 async fn synthesize(app: Shared, req: Speech, deadline: Instant) -> Result<Response, Error> {
     let bad = |msg| (StatusCode::BAD_REQUEST, msg);
-    if req.model != MODEL {
+    if !MODELS.contains(&req.model.as_str()) {
         return Err(bad("Unknown model"));
     }
     if req.input.trim().is_empty()
@@ -180,53 +209,126 @@ async fn synthesize(app: Shared, req: Speech, deadline: Instant) -> Result<Respo
     if req.input.chars().count() > app.cfg.max_chars {
         return Err((StatusCode::PAYLOAD_TOO_LARGE, "Text too long"));
     }
-    if req.speed.unwrap_or(1.) != 1. || req.stream_format.as_deref().is_some_and(|f| f != "audio") {
-        return Err(bad("Only speed=1 and stream_format=audio are supported"));
-    }
-    let voice = req.voice.unwrap_or_else(|| app.cfg.default_voice.clone());
-    let meta = app
-        .pool
-        .voices
-        .get(&voice)
+    let sse = match req.stream_format.as_deref().unwrap_or("audio") {
+        "audio" => false,
+        "sse" => true,
+        _ => return Err(bad("stream_format must be audio or sse")),
+    };
+    let filters = audio::effects(
+        req.speed.unwrap_or(1.),
+        req.instructions.as_deref().unwrap_or(""),
+    )
+    .map_err(bad)?;
+    let requested = match req.voice {
+        Some(VoiceRef::Name(name)) => name,
+        Some(VoiceRef::Id { id }) => id,
+        None => app.cfg.default_voice.clone(),
+    };
+    let inferred = catalog::guess(&req.input);
+    let fallback = &app.pool.voices[&app.cfg.default_voice].language;
+    let alias_lang = req.language.as_deref().unwrap_or_else(|| {
+        if app.cfg.langs.iter().any(|l| l == inferred) {
+            inferred
+        } else {
+            fallback
+        }
+    });
+    let voice = catalog::alias(&requested, alias_lang)
+        .unwrap_or(&requested)
+        .to_owned();
+    let custom = catalog::get(app.cfg.voice_dir.as_deref(), &voice);
+    let voice_lang = custom
+        .as_ref()
+        .map(|(_, v)| &v.language)
+        .or_else(|| app.pool.voices.get(&voice).map(|v| &v.language))
         .ok_or_else(|| bad("Unknown voice"))?;
-    let lang = req.language.unwrap_or_else(|| meta.language.clone());
+    let lang = req.language.unwrap_or_else(|| voice_lang.clone());
     if !app.cfg.langs.contains(&lang) {
         return Err(bad("Unsupported language"));
     }
-    let mut rx = app
+    let input = app
         .pool
-        .submit(req.input, voice, lang, deadline)
+        .submit(req.input, voice.clone(), lang, custom, deadline)
         .ok_or((StatusCode::TOO_MANY_REQUESTS, "All models busy"))?;
-    let mut pcm = receive(&mut rx, deadline).await?.ok_or(FAILED)?;
-    if req.response_format == Format::Pcm {
-        // After HTTP 200 an error must abort the stream, never masquerade as a clean EOF.
-        let body =
-            futures_util::stream::try_unfold((Some(pcm), rx), move |(first, mut rx)| async move {
-                let next = match first {
-                    Some(pcm) => Some(pcm),
-                    None => receive(&mut rx, deadline)
-                        .await
-                        .map_err(|(_, s)| io::Error::other(s))?,
+    let format = req.response_format;
+    let mut rx = audio::encode(format, filters, input, deadline);
+    let mut first = receive(&mut rx, deadline).await?.ok_or(FAILED)?;
+    let body = if format == Format::Wav {
+        while let Some(part) = receive(&mut rx, deadline).await? {
+            if first.len() + part.len() > 1200 * 48000 {
+                return Err(bad("WAV output exceeds 1200 seconds"));
+            }
+            first.extend(part);
+        }
+        let wav = audio::wav(&first);
+        if sse {
+            let frames = Bytes::from(wav);
+            let events = futures_util::stream::unfold(Some(frames), |state| async move {
+                let mut data = state?;
+                let (output, next) = if data.is_empty() {
+                    (done(), None)
+                } else {
+                    (delta(&data.split_to(data.len().min(16384))), Some(data))
                 };
-                Ok::<_, io::Error>(next.map(|buf| (Bytes::from(buf), (None, rx))))
+                Some((Ok::<_, io::Error>(output), next))
             });
-        return Ok((
-            [
-                ("content-type", "audio/pcm"),
-                ("x-accel-buffering", "no"),
-                ("x-sample-rate", "24000"),
-            ],
-            Body::from_stream(body),
-        )
-            .into_response());
-    }
-    while let Some(part) = receive(&mut rx, deadline).await? {
-        pcm.extend(part);
-    }
-    let (mime, bytes) = if req.response_format == Format::Wav {
-        ("audio/wav", audio::wav(&pcm))
+            Body::from_stream(events)
+        } else {
+            Body::from(wav)
+        }
     } else {
-        ("audio/mpeg", audio::mp3(&pcm).await.map_err(|_| FAILED)?)
+        let stream = futures_util::stream::unfold(
+            Some((Some(Bytes::from(first)), rx)),
+            move |state| async move {
+                let (first, mut rx) = state?;
+                let result = match first {
+                    Some(buf) => Ok(Some(buf)),
+                    None => receive(&mut rx, deadline).await.map(|v| v.map(Bytes::from)),
+                };
+                match result {
+                    Ok(Some(mut data)) => {
+                        let tail = if sse && data.len() > 16384 {
+                            Some(data.split_off(16384))
+                        } else {
+                            None
+                        };
+                        Some((Ok(if sse { delta(&data) } else { data }), Some((tail, rx))))
+                    }
+                    Ok(None) if sse => Some((Ok(done()), None)),
+                    Ok(None) => None,
+                    Err((_, msg)) if sse => {
+                        Some((Ok(frame(json!({"type":"error","message":msg}))), None))
+                    }
+                    Err((_, msg)) => Some((Err(io::Error::other(msg)), None)),
+                }
+            },
+        );
+        Body::from_stream(stream)
     };
-    Ok(([(header::CONTENT_TYPE, mime)], bytes).into_response())
+    let mime = if sse {
+        "text/event-stream"
+    } else {
+        format.mime()
+    };
+    Ok((
+        [
+            ("content-type", mime),
+            ("x-accel-buffering", "no"),
+            ("x-sample-rate", "24000"),
+            ("x-tts-voice", voice.as_str()),
+            ("x-tts-model", MODEL),
+        ],
+        body,
+    )
+        .into_response())
+}
+
+fn frame(value: serde_json::Value) -> Bytes {
+    Bytes::from(format!("data: {value}\n\n"))
+}
+fn delta(data: &[u8]) -> Bytes {
+    frame(json!({"type":"speech.audio.delta","delta":STANDARD.encode(data)}))
+}
+fn done() -> Bytes {
+    frame(json!({"type":"speech.audio.done"}))
 }
