@@ -1,5 +1,6 @@
 use crate::{
     config::Config,
+    language::Run,
     native::{Model, Voices},
     segment,
 };
@@ -86,9 +87,7 @@ impl Pool {
 
     pub fn submit(
         &self,
-        text: String,
-        voice: String,
-        lang: String,
+        runs: Vec<Run>,
         custom: Option<(std::path::PathBuf, crate::voices::Custom)>,
         deadline: Instant,
     ) -> Option<mpsc::Receiver<Event>> {
@@ -107,15 +106,15 @@ impl Pool {
                 return;
             }
             let result = generate(
-                &text,
-                |s| {
+                &runs,
+                |run, s| {
                     ensure!(!cancelled(), "cancelled");
-                    model.speak(&voice, &lang, s, &cancelled)
+                    model.speak(&run.voice, &run.language, s, &cancelled)
                 },
                 |buf| send(Event::Audio(buf)),
             );
-            if custom.is_some() {
-                model.unload_custom(&voice);
+            if let Some((_, meta)) = custom {
+                model.unload_custom(&meta.id);
             }
             if !cancelled() {
                 send(match result {
@@ -130,25 +129,32 @@ impl Pool {
 }
 
 fn generate(
-    text: &str,
-    mut speak: impl FnMut(&str) -> Result<Option<Vec<u8>>>,
+    runs: &[Run],
+    mut speak: impl FnMut(&Run, &str) -> Result<Option<Vec<u8>>>,
     mut emit: impl FnMut(Vec<u8>) -> bool,
 ) -> Result<bool> {
-    let mut pending = segment::chunks(text);
+    let mut pending: Vec<_> = runs
+        .iter()
+        .flat_map(|run| {
+            segment::chunks(&run.text)
+                .into_iter()
+                .map(move |s| (run, s))
+        })
+        .collect();
     pending.reverse();
     let mut total = 0;
     let mut gap = 0;
-    while let Some(chunk) = pending.pop() {
+    while let Some((run, chunk)) = pending.pop() {
         let trimmed = chunk.trim();
         if !trimmed.chars().any(char::is_alphanumeric) {
             gap = gap.max(segment::pause(chunk) * RATE * 2 / 1000);
             continue;
         }
-        let Some(mut pcm) = speak(trimmed)? else {
+        let Some(mut pcm) = speak(run, trimmed)? else {
             let Some((first, second)) = segment::smaller(chunk) else {
                 return Ok(false);
             };
-            pending.extend([second, first]);
+            pending.extend([(run, second), (run, first)]);
             continue;
         };
         total += gap + pcm.len();
@@ -161,7 +167,15 @@ fn generate(
             pcm = joined;
         }
         ensure!(emit(pcm), "receiver closed");
-        gap = segment::pause(chunk) * RATE * 2 / 1000;
+        let switching = pending
+            .last()
+            .is_some_and(|(next, _)| next.language != run.language);
+        let pause = segment::pause(if switching {
+            chunk.trim_end_matches([' ', '\t'])
+        } else {
+            chunk
+        });
+        gap = pause.max(if switching { 25 } else { 0 }) * RATE * 2 / 1000;
     }
     Ok(total > 0)
 }
@@ -169,6 +183,13 @@ fn generate(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn zh(s: &str) -> [Run; 1] {
+        [Run {
+            text: s.into(),
+            language: "zh".into(),
+            voice: "mei".into(),
+        }]
+    }
     #[test]
     fn retries_without_replaying() {
         let input = "甲乙丙丁戊己庚辛壬癸".repeat(50);
@@ -176,8 +197,8 @@ mod tests {
         let mut retries = 0;
         assert!(
             generate(
-                &input,
-                |s| {
+                &zh(&input),
+                |_, s| {
                     if s.chars().count() > 4 {
                         retries += 1;
                         Ok(None)
@@ -197,12 +218,12 @@ mod tests {
     }
     #[test]
     fn stops_on_cancel_or_irreducible_input() {
-        assert!(!generate("字", |_| Ok(None), |_| panic!()).unwrap());
+        assert!(!generate(&zh("字"), |_, _| Ok(None), |_| panic!()).unwrap());
         let mut calls = 0;
         assert!(
             generate(
-                &"句子。".repeat(200),
-                |_| {
+                &zh(&"句子。".repeat(200)),
+                |_, _| {
                     calls += 1;
                     Ok(Some(vec![0]))
                 },

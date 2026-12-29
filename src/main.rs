@@ -2,6 +2,7 @@ mod api;
 mod audio;
 mod config;
 mod engine;
+mod language;
 mod models;
 mod native;
 mod segment;

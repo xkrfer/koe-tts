@@ -18,7 +18,7 @@ MODEL = 'neutts-mini-1'
 KEY = secrets.token_hex(32)
 
 
-def request(port, path, status=200, auth=KEY, body=None, stream=False):
+def request(port, path, status=200, auth=KEY, body=None, stream=False, routing=None):
     conn = http.client.HTTPConnection('127.0.0.1', port, timeout=150)
     headers = {'Content-Type': 'application/json'}
     if auth:
@@ -28,6 +28,9 @@ def request(port, path, status=200, auth=KEY, body=None, stream=False):
                  None if body is None else json.dumps(body).encode(), headers)
     response = conn.getresponse()
     assert response.status == status, (path, response.status, response.read(256))
+    if routing:
+        actual = (response.getheader('X-TTS-Languages'), response.getheader('X-TTS-Voices'))
+        assert actual == routing, (actual, routing)
     if stream:
         assert response.chunked
         assert response.getheader('Content-Type') == 'audio/pcm'
@@ -62,6 +65,8 @@ def test(port):
         request(port, SPEECH, 400, body={**base, **extra})
     request(port, SPEECH, 413, body={**base, 'input':'长' * 4097})
     print('auth, metadata, validation OK')
+    if {'zh','en'} <= set(health['languages']):
+        languages(port)
     if args.sdk:
         from openai import OpenAI
         with OpenAI(api_key=KEY, base_url=f'http://127.0.0.1:{port}/v1', max_retries=0) as client:
@@ -86,6 +91,25 @@ def test(port):
         cloning(port,base)
     text = '清晨的阳光照进屋里，远处传来几声鸟鸣。我们沿着河边慢慢走，经过一座石桥，最后在图书馆门口停了下来。' * 5
     request(port, SPEECH, body={**base, 'input':text, 'response_format':'pcm'}, stream=True)
+
+
+def languages(port):
+    def pcm(text, expected, **fields):
+        body={'model': MODEL, 'input': text, 'response_format':'pcm', **fields}
+        return request(port, SPEECH, body=body, routing=expected)
+    text='Please check your email before the meeting starts at nine.'
+    en=pcm(text, ('en','amelia'), voice='amelia', language='en')
+    assert pcm(text, ('en','amelia')) == en
+    assert pcm(text, ('en','amelia'), voice='mei', language='auto') == en
+    pcm(text, ('en','oscar'), voice='wei')
+    line='请跟我读：'+text+' 谢谢。'
+    mixed=pcm(line, ('zh,en','mei,amelia'), voice='alloy')
+    assert mixed.startswith(pcm('请跟我读：', ('zh','mei'), voice='mei', language='zh'))
+    assert en in mixed
+    assert mixed.endswith(pcm('谢谢。', ('zh','mei'), voice='mei', language='zh'))
+    pcm(line, ('zh,en','mei'), voice='mei', voice_mode='fixed')
+    pcm(line, ('zh','mei'), voice='mei', language='zh')
+    print('English, mixed PCM, fixed voice and explicit language OK')
 
 
 def formats(port, base):

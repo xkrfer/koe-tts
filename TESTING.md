@@ -15,6 +15,12 @@ python3 scripts/verify.py --sdk
 python3 scripts/verify.py --sdk --cloning
 ```
 
+## 0.3.0 中英混读
+
+在 Linux amd64 上对同一句 `Good morning. Please check your email before the meeting starts at nine.` 做合成和英文回转写。省略音色时，0.2.0 使用中文 `mei`，该样本回转写为空；自动模式使用 `amelia`，回转写为 `Good morning, please check your email before the meeting starts at 9.`。单次回转写不能替代音质听评。
+
+混读样本为 `请跟我读：Please check your email before the meeting starts at nine. 谢谢。`。英文识别器对整段混合音频返回空文本，因此改用逐段 PCM 比对。三个片段与独立的中文、英文、中文合成结果按顺序逐字节匹配。`scripts/verify.py` 还检查固定音色、显式语言、音色别名和纯英文的默认路由。
+
 ## 0.2.0 兼容性测试
 
 在 macOS 和 Linux amd64 上分别验证 6 种格式 × 2 种传输方式。验证程序解码 SSE 的 Base64 分片、检查 `speech.audio.done`，并用 FFmpeg 解码每种封装格式。原始 PCM 直接检查字节数与时长。需要完整的 FFmpeg；`--skip-mp3` 跳过所有涉及 FFmpeg 的格式和变速验证。

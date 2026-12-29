@@ -262,14 +262,11 @@ pub fn alias(name: &str, lang: &str) -> Option<&'static str> {
     Some(if low { pair.1 } else { pair.0 })
 }
 
-pub fn guess(input: &str) -> &'static str {
-    if input.contains(|c| ('\u{3040}'..='\u{30ff}').contains(&c)) {
-        "ja"
-    } else if input.contains(|c| ('\u{ac00}'..='\u{d7af}').contains(&c)) {
-        "ko"
-    } else if input.contains(|c| ('\u{3400}'..='\u{9fff}').contains(&c)) {
-        "zh"
-    } else {
-        "en"
-    }
+pub fn counterpart(name: &str, lang: &str) -> Option<&'static str> {
+    let family = match name {
+        "wei" | "hao" | "oscar" | "junho" | "kenji" | "louis" | "felix" | "jonas" | "diego"
+        | "marco" | "rafael" => "echo",
+        _ => "alloy",
+    };
+    alias(family, lang)
 }

@@ -152,6 +152,7 @@ struct Speech {
     voice: Option<VoiceRef>,
     instructions: Option<String>,
     language: Option<String>,
+    voice_mode: Option<String>,
     #[serde(default)]
     response_format: Format,
     speed: Option<f64>,
@@ -219,36 +220,45 @@ async fn synthesize(app: Shared, req: Speech, deadline: Instant) -> Result<Respo
         req.instructions.as_deref().unwrap_or(""),
     )
     .map_err(bad)?;
-    let requested = match req.voice {
-        Some(VoiceRef::Name(name)) => name,
-        Some(VoiceRef::Id { id }) => id,
-        None => app.cfg.default_voice.clone(),
-    };
-    let inferred = catalog::guess(&req.input);
-    let fallback = &app.pool.voices[&app.cfg.default_voice].language;
-    let alias_lang = req.language.as_deref().unwrap_or_else(|| {
-        if app.cfg.langs.iter().any(|l| l == inferred) {
-            inferred
-        } else {
-            fallback
-        }
+    let requested = req.voice.map(|voice| match voice {
+        VoiceRef::Name(name) => name,
+        VoiceRef::Id { id } => id,
     });
-    let voice = catalog::alias(&requested, alias_lang)
-        .unwrap_or(&requested)
-        .to_owned();
-    let custom = catalog::get(app.cfg.voice_dir.as_deref(), &voice);
-    let voice_lang = custom
-        .as_ref()
-        .map(|(_, v)| &v.language)
-        .or_else(|| app.pool.voices.get(&voice).map(|v| &v.language))
-        .ok_or_else(|| bad("Unknown voice"))?;
-    let lang = req.language.unwrap_or_else(|| voice_lang.clone());
-    if !app.cfg.langs.contains(&lang) {
-        return Err(bad("Unsupported language"));
+    let fixed = match req.voice_mode.as_deref().unwrap_or("auto") {
+        "auto" => false,
+        "fixed" => true,
+        _ => return Err(bad("voice_mode must be auto or fixed")),
+    };
+    let custom = requested
+        .as_deref()
+        .and_then(|name| catalog::get(app.cfg.voice_dir.as_deref(), name));
+    let runs = crate::language::Selection {
+        requested: requested.as_deref(),
+        default: &app.cfg.default_voice,
+        custom_language: custom.as_ref().map(|(_, v)| v.language.as_str()),
+        language: req.language.as_deref(),
+        fixed,
+        enabled: &app.cfg.langs,
+        voices: &app.pool.voices,
     }
+    .plan(&req.input)
+    .map_err(bad)?;
+    let mut languages = Vec::new();
+    let mut ids = Vec::new();
+    for run in &runs {
+        if !languages.contains(&run.language.as_str()) {
+            languages.push(run.language.as_str());
+        }
+        if !ids.contains(&run.voice.as_str()) {
+            ids.push(run.voice.as_str());
+        }
+    }
+    let voice = ids[0].to_owned();
+    let voices = ids.join(",");
+    let langs = languages.join(",");
     let input = app
         .pool
-        .submit(req.input, voice.clone(), lang, custom, deadline)
+        .submit(runs, custom, deadline)
         .ok_or((StatusCode::TOO_MANY_REQUESTS, "All models busy"))?;
     let format = req.response_format;
     let mut rx = audio::encode(format, filters, input, deadline);
@@ -316,6 +326,8 @@ async fn synthesize(app: Shared, req: Speech, deadline: Instant) -> Result<Respo
             ("x-accel-buffering", "no"),
             ("x-sample-rate", "24000"),
             ("x-tts-voice", voice.as_str()),
+            ("x-tts-voices", voices.as_str()),
+            ("x-tts-languages", langs.as_str()),
             ("x-tts-model", MODEL),
         ],
         body,

@@ -74,13 +74,26 @@ curl -fsS http://127.0.0.1:8001/v1/audio/speech \
 | `model` | 必填，`neutts-mini-1`。兼容 `tts-1`、`tts-1-hd`、`gpt-4o-mini-tts` 及其 `-2025-03-20`、`-2025-12-15` 版本名，全部调用本地 NeuTTS。 |
 | `input` | 必填，含可发音文字或数字。默认最多 4096 个 Unicode 码点。 |
 | `voice` | 名称或 `{"id":"voice_…"}`，默认 `mei`。中文 `mei`、`wei`、`hao`；英语 `amelia`、`oscar`；日语 `haruka`、`kenji`；韩语 `minji`、`junho`。 |
-| `language` | 扩展参数。默认使用所选音色的语言；对兼容别名按假名、韩文、汉字、其余文本依次推断日、韩、中、英。混读或纯汉字日语建议显式指定。 |
+| `language` | 扩展参数，省略或 `auto` 时按片段选择发音语言。指定 `zh`、`en`、`ja`、`ko` 时整篇固定使用该语言。 |
+| `voice_mode` | 扩展参数。默认 `auto` 匹配各语言的音色；`fixed` 只切换发音语言，保持同一音色。 |
 | `response_format` | `mp3`（默认 96 kbps）、`opus`（Ogg）、`aac`（ADTS）、`flac`、`wav`、`pcm`。PCM 是无文件头、24 kHz、单声道、16 位有符号小端。 |
 | `speed` | 0.25–4.0，默认 1。FFmpeg 分级变速，单独设置语速时保持音高。 |
 | `stream_format` | `audio`（默认原始音频）或 `sse`（Base64 音频事件）。 |
 | `instructions` | 可选，最多 4096 个字符。支持下列本地预设，不能执行任意自然语言表演指令。 |
 
 `alloy`、`coral`、`nova`、`sage`、`shimmer`、`marin` 映射到对应语言的本地女声；`ash`、`ballad`、`echo`、`fable`、`onyx`、`verse`、`cedar` 映射到本地男声。中文男声默认 `wei`，`onyx` 和 `cedar` 使用 `hao`。名称仅供兼容客户端，不复刻 OpenAI 声音。响应头 `X-TTS-Model` 和 `X-TTS-Voice` 标明实际使用的模型和音色。
+
+### 英文和中英混读
+
+```json
+{"model":"neutts-mini-1","voice":"mei","input":"请打开 Settings，然后点击 Sign in。","language":"auto"}
+```
+
+自动模式根据文字系统分段。中文使用 `mei`，英文短语使用 `amelia`；`wei` 和 `hao` 对应英文 `oscar`。纯英文输入即使省略音色或传 `mei`，也自动使用 `amelia`。音色切换有助于发音，但会听出说话人变化。需要保留原声时传 `voice_mode: "fixed"`。自定义音色始终固定。显式指定 `language` 和内置音色时尊重两者，不自动切换。
+
+连续英文单词和品牌名按短语处理。汉字默认按中文，有假名的句子用日语读汉字，韩文字母使用韩语。默认四语配置下拉丁字母按英文处理，纯数字回退到音色语言。该规则不能可靠区分欧洲语言或纯汉字日语。每次最多允许 128 个语言片段。响应头 `X-TTS-Languages` 和 `X-TTS-Voices` 按首次出现顺序列出去重后的语言和音色，`X-TTS-Voice` 返回首段音色。
+
+OpenAI Python SDK 可直接省略 `language`。固定音色时在 `client.audio.speech.create` 传 `extra_body={"language":"auto", "voice_mode":"fixed"}`。如果客户端默认发送 `language: "zh"`，请先移除该字段，或改为 `auto`。
 
 ### 语速、风格和 SSE
 
